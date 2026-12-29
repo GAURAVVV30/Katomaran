@@ -1,0 +1,28 @@
+{
+  "frames_read": 1502,
+  "frames_processed": 1502,
+  "wall_s": 53.09,
+  "fps": 28.29,
+  "latency_ms_p50": 2166.3,
+  "latency_ms_p95": 2196.4,
+  "latency_ms_max": 2224.2,
+  "fps_by_tenth": [
+    29.8,
+    44.29,
+    33.02,
+    22.82,
+    22.72,
+    22.95,
+    24.6,
+    58.25,
+    27.56,
+    24.14
+  ],
+  "stage_ms": {
+    "detect": 70.225,
+    "track": 0.035,
+    "align+embed+match": 0.47,
+    "events": 0.005,
+    "store.flush": 0.084
+  }
+}

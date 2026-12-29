@@ -1,0 +1,19 @@
+# Archives and Videos
+*.zip
+*.mp4
+data/
+
+# AI / ML Models
+*.pt
+*.pth
+*.onnx
+*.bin
+*.h5
+models/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+env/

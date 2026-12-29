@@ -1,0 +1,43 @@
+{
+  "frames_read": 1502,
+  "frames_processed": 1502,
+  "wall_s": 56.44,
+  "fps": 26.61,
+  "latency_ms_p50": 2275.9,
+  "latency_ms_p95": 2371.6,
+  "latency_ms_max": 2413.6,
+  "fps_by_tenth": [
+    28.54,
+    41.57,
+    30.74,
+    21.69,
+    21.53,
+    21.6,
+    23.33,
+    53.6,
+    25.18,
+    22.76
+  ],
+  "stage_ms": {
+    "detect": 74.501,
+    "track": 0.035,
+    "align+embed+match": 0.488,
+    "events": 0.008,
+    "store.flush": 0.244
+  },
+  "detect_calls": 1264,
+  "mirror_calls": 513,
+  "empty_frames": 507,
+  "detect_ms_by_tenth": [
+    43.95,
+    38.95,
+    42.79,
+    46.08,
+    46.12,
+    46.26,
+    45.22,
+    35.62,
+    45.68,
+    45.42
+  ]
+}
