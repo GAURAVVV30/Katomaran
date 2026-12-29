@@ -1,6 +1,9 @@
 # Archives and Videos
 *.zip
 *.mp4
+*.avi
+*.mkv
+*.mov
 data/
 
 # AI / ML Models
@@ -13,7 +16,25 @@ models/
 
 # Python cache & virtual environments
 __pycache__/
+*.pyc
 *.py[cod]
 venv/
 .venv/
 env/
+
+# Experiment & test artifacts
+out*/
+results*/
+baselines*/
+config_*.json
+baseline.json
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Keep curated sample output
+!sample_output/
+!sample_output/**
+!visitor-counter/sample_output/
+!visitor-counter/sample_output/**

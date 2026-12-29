@@ -183,4 +183,47 @@ Per-stage average time (`out-final/metrics.json`): `detect` 43.591 ms, `track` 0
 
 > **Thermal caveat:** Measured on an AMD Ryzen 7 7435HS (8 physical cores / 16 logical threads). Sustained CPU temperature reached **84–93 °C** (`acpitz`), so single-run FPS can vary by ~5–10% across runs and results will vary on other hardware.
 
+## Final Configuration (`config.json`)
+
+```json
+{
+  "num_threads": 0,
+  "detection_frame_skip": 2,
+  "det_input_size": 640,
+  "det_conf": 0.5,
+  "min_face_px": 32,
+  "track_max_age_s": 1.0,
+  "exit_grace_s": 2.0,
+  "registration_min_quality": 0.5,
+  "match_threshold": 0.4,
+  "mirror_policy": "active",
+  "mirror_probe_k": 8,
+  "reembed_s": 0.0,
+  "min_hits_to_register": 1,
+  "models": {
+    "detector": "models/yolov8n-face.onnx",
+    "recognizer": "models/w600k_mbf.onnx"
+  }
+}
+```
+
+## Assumptions
+
+- **CPU-only inference**: both ONNX Runtime sessions use `CPUExecutionProvider`; the discrete GPU is not used.
+- **Single process per `--out` directory**: SQLite WAL mode and crash reconciliation assume one writer process owns a given output directory at a time.
+- **Optional `psutil`**: `num_threads: 0` uses `psutil.cpu_count(logical=False)` when available and falls back to `os.cpu_count() // 2` without failing if `psutil` is not installed.
+- **Live RTSP**: TCP transport is enabled via `OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;tcp`; visits still open on `SIGINT`/`SIGTERM` intentionally have no exit event.
+- **Models & input size**: pretrained weights (`yolov8n-face.onnx`, `w600k_mbf.onnx`), `det_input_size: 640`, and detection/matching/quality thresholds are kept unchanged from the original repository.
+
+## Test Machine Specifications
+
+- **CPU**: AMD Ryzen 7 7435HS (8 physical cores / 16 logical threads)
+- **GPU**: NVIDIA Corporation GA107 [GeForce RTX 2050] (unused — CPU-only execution)
+- **RAM**: 15 GiB (`16 GB` nominal, `8.0 GiB` swap)
+- **Environment**: Python 3.11.18, `onnxruntime 1.31.1`, `opencv-python-headless 4.14.0.94`, `numpy 2.3.5`, `psutil 7.2.2`
+
+See [RESULTS.md](RESULTS.md) for the full scorecard and [`sample_output/`](sample_output/) for a complete sample run.
+
+This project is a part of a hackathon run by https://katomaran.com
+
 
