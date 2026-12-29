@@ -1,4 +1,5 @@
 """Per-frame processing: detect -> track -> recognise/register -> entry/exit events."""
+import array
 import queue
 import threading
 import time
@@ -42,7 +43,17 @@ class Pipeline:
         self.skip = max(1, int(cfg["detection_frame_skip"]))
         self.min_face_px = cfg["min_face_px"]
         self.registration_min_quality = cfg["registration_min_quality"]
-        self.reembed_s = cfg.get("reembed_s", 1.0) if reembed_s is None else reembed_s
+        self.reembed_s = cfg.get("reembed_s", 0.0) if reembed_s is None else reembed_s
+        self.mirror_policy = cfg.get("mirror_policy", "active")
+        if self.mirror_policy not in ("always", "active", "every_k"):
+            raise ValueError(f"unknown mirror_policy: {self.mirror_policy}")
+        self.mirror_window_s = float(cfg.get("mirror_window_s", 2.0))
+        self.mirror_k = max(1, int(cfg.get("mirror_k", 2)))
+        self.mirror_probe_k = max(0, int(cfg.get("mirror_probe_k", 8)))
+        self.min_hits_to_register = max(1, int(cfg.get("min_hits_to_register", 1)))
+        self._prev_det_found = False
+        self._last_mirror_hit_t = None
+        self._empty_streak = 0
         self.gallery = Gallery(cfg["match_threshold"])
         for face_id, emb in store.load_faces():
             self.gallery.add(face_id, emb)
@@ -52,8 +63,8 @@ class Pipeline:
         self.detect_calls = 0
         self.mirror_calls = 0
         self.empty_frames = 0
-        self._frame_detect_s = []
-        self._frame_detect_calls = []
+        self._frame_detect_s = array.array("d")
+        self._frame_detect_calls = array.array("d")
         self._stage_s = {k: 0.0 for k in ("detect", "track", "align+embed+match", "events", "store.flush")}
         self._stage_n = {k: 0 for k in self._stage_s}
         self.log.info("start: %d known faces", len(self.gallery.embs))
@@ -80,13 +91,31 @@ class Pipeline:
         self.detect_calls += 1
         dets = self.detector.detect(frame)
         if not dets:
-            # Nothing found: try the mirror image as well. The detector misses more faces turned to
-            # one side than to the other, and mirroring swaps the sides.
-            calls += 1
-            self.detect_calls += 1
-            self.mirror_calls += 1
-            dets = unmirror(self.detector.detect(np.ascontiguousarray(frame[:, ::-1])), frame.shape[1])
-        if not dets:
+            # Nothing found: optionally try the mirror image according to mirror_policy.
+            self._empty_streak += 1
+            if self.mirror_policy == "always":
+                run_mirror = True
+            elif self.mirror_policy == "active":
+                recent_mirror = (
+                    self._last_mirror_hit_t is not None
+                    and (t - self._last_mirror_hit_t) <= self.mirror_window_s
+                )
+                probe = self.mirror_probe_k > 0 and (self._empty_streak % self.mirror_probe_k) == 0
+                run_mirror = bool(self.tracker.tracks) or self._prev_det_found or recent_mirror or probe
+            else:  # "every_k"
+                run_mirror = (self._empty_streak % self.mirror_k) == 0
+            if run_mirror:
+                calls += 1
+                self.detect_calls += 1
+                self.mirror_calls += 1
+                dets = unmirror(self.detector.detect(np.ascontiguousarray(frame[:, ::-1])), frame.shape[1])
+                if dets:
+                    self._last_mirror_hit_t = t
+        if dets:
+            self._empty_streak = 0
+            self._prev_det_found = True
+        else:
+            self._prev_det_found = False
             self.empty_frames += 1
         dets = [d for d in dets if d.size >= self.min_face_px]
         t1 = time.perf_counter()
@@ -96,7 +125,10 @@ class Pipeline:
         self._frame_detect_calls.append(calls)
 
         matched, new, removed = self.tracker.update(dets, t)
+        for tr in matched:
+            tr.hits = getattr(tr, "hits", 1) + 1
         for tr in new:
+            tr.hits = 1
             tr.first_frame = frame
             self.log.info("t=%.2f tracking start track=%d bbox=%s", t, tr.track_id, tr.det.bbox.astype(int).tolist())
         for tr in removed:
@@ -106,7 +138,7 @@ class Pipeline:
 
         for tr in matched + new:
             ts = time.perf_counter()
-            self._recognise(tr, frame, t)
+            switched = bool(self._recognise(tr, frame, t))
             te = time.perf_counter()
             self._record_stage("align+embed+match", te - ts)
             if tr.face_id is None:
@@ -114,6 +146,8 @@ class Pipeline:
             ev = self.visits.seen(
                 tr.face_id, t, tr.det.bbox, frame, tr.first_t, tr.first_bbox, tr.first_frame, crop_face
             )
+            if not switched:
+                tr.first_frame = None
             if ev:
                 self.store.add_event(ev)
                 self.store.save_frame(frame, ev)
@@ -147,6 +181,8 @@ class Pipeline:
                 tr.face_id = best_id
                 self.log.info("t=%.2f recognition track=%d face_id=%d sim=%.3f", t, tr.track_id, best_id, sim)
             else:
+                if getattr(tr, "hits", 1) < self.min_hits_to_register:
+                    return
                 tr.face_id = self.store.add_face(emb, t)
                 self.gallery.add(tr.face_id, emb)
                 self.log.info("t=%.2f registration face_id=%d track=%d quality=%.2f", t, tr.face_id, tr.track_id, quality)
@@ -158,11 +194,13 @@ class Pipeline:
             self.log.info("t=%.2f recognition track=%d face_id=%d->%d sim=%.3f", t, tr.track_id, tr.face_id, best_id, sim)
             tr.face_id = best_id
             tr.first_t, tr.first_bbox, tr.first_frame = t, tr.det.bbox.copy(), frame
+            return True
         elif (
             len(self.gallery.embs.get(tr.face_id, ())) < self.gallery.max_per_id
             and self.gallery.threshold <= own < 0.8
         ):
             self.gallery.add(tr.face_id, emb)
+        return False
 
     def finish(self):
         """End of a file: close every open visit."""
@@ -176,11 +214,24 @@ END = object()
 
 
 class _LiveAdapter:
-    def __init__(self, source):
+    def __init__(self, source, log=None, stall_warn_s=5.0):
         self.source = source
+        self.log = log
+        self.stall_warn_s = stall_warn_s
+        self._last_frame_t = time.monotonic()
+        self._warned = False
 
     def get(self, timeout=0.5):
-        return self.source.read(timeout=timeout)
+        item = self.source.read(timeout=timeout)
+        now = time.monotonic()
+        if item is not None:
+            self._last_frame_t = now
+            self._warned = False
+        elif not self._warned and (now - self._last_frame_t) >= self.stall_warn_s:
+            self._warned = True
+            if self.log is not None:
+                self.log.warning("no frame from live source for %.1f s", now - self._last_frame_t)
+        return item
 
     def close(self):
         pass
@@ -224,8 +275,12 @@ class Prefetcher:
 
 def run(pipeline, source, stop):
     """Frame loop. Returns the metrics.json dict."""
-    latencies, done = [], []  # per frame: read-to-finished in ms, finish time in s since start
-    frames = _LiveAdapter(source) if isinstance(source, LiveSource) or hasattr(source, "url") else Prefetcher(source)
+    latencies, done = array.array("d"), array.array("d")  # per frame: read-to-finished in ms, finish time in s since start
+    frames = (
+        _LiveAdapter(source, log=pipeline.log)
+        if isinstance(source, LiveSource) or hasattr(source, "url")
+        else Prefetcher(source)
+    )
     ended = False
     start = time.perf_counter()
     try:

@@ -2,4 +2,16 @@ __pycache__/
 *.pyc
 .venv/
 models/
-out/
+data/*.mp4
+data/*.avi
+data/*.mkv
+data/*.mov
+out*/
+baselines*/
+results_final/
+results/mirror_diff/
+results/min_hits_diff/
+results/spotcheck/
+results/*.jpg
+config_*.json
+baseline.json

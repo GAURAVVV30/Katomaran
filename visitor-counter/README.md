@@ -135,3 +135,52 @@ vcount/store.py         database, events.jsonl, events.log and crops
 
 - `w600k_mbf.onnx` (InsightFace `buffalo_s`): InsightFace's pretrained models are available for **non-commercial research purposes only**. See https://github.com/deepinsight/insightface#license.
 - `yolov8n-face.onnx`: YOLOv8-face by derronqi (https://github.com/derronqi/yolov8-face), GPL-3.0, built on Ultralytics YOLOv8 (AGPL-3.0). The ONNX export comes from https://github.com/hpc203/yolov8-face-landmarks-opencv-dnn.
+
+## Optimisation changes
+
+### What changed
+- **Persistent detector session & preallocated canvas** (`vcount/detector.py`): `Detector.__init__` accepts an optional `session` (creating one once if omitted), stores `self.session` and `self.input_name`, and reuses a preallocated `114`-filled canvas via `canvas.fill(114)`.
+- **Thread settings & environment guards** (`vcount/models.py`, `run.py`): both ONNX Runtime sessions use a shared helper (`inter_op_num_threads=1`, `ORT_SEQUENTIAL`, `ORT_ENABLE_ALL`, `CPUExecutionProvider`), OpenCV uses `cv2.setNumThreads(1)`, and `num_threads: 0` resolves to `max(1, physical_cores - 1)` via `psutil.cpu_count(logical=False)` (`psutil` is optional — falls back to `os.cpu_count() // 2` if unavailable, logged at `DEBUG`). `run.py` sets `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, and `OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;tcp` before importing `vcount.*`.
+- **Mirror fallback policy** (`vcount/pipeline.py`, `config.json`): defaults to `mirror_policy: "active"` with `mirror_probe_k: 8`, running the mirror pass only when a track is active, the previous detection cycle found a face, a mirror hit occurred within `mirror_window_s` (2.0 s), or on every 8th consecutive empty cycle.
+- **Gallery bug fix & `reembed_s` default** (`vcount/recognition.py`, `vcount/pipeline.py`): fixed `Gallery.add()` to trim in place so each `face_id` keeps at most `max_per_id` embeddings (preserving index `0`) and only invalidates the cached match matrix when the gallery changes. `reembed_s` defaults to `0.0` (throttling to `1.0 s` gained only `+1.58%` mean FPS across 7 videos while altering events on 4 of them).
+- **Batched, crash-safe store with unique events** (`vcount/store.py`, `vcount/visits.py`): enabled SQLite `WAL` + `synchronous=NORMAL`, added `CREATE UNIQUE INDEX IF NOT EXISTS ux_events ON events(face_id, event, video_time_s)`, used `INSERT OR IGNORE` in `add_event()`, and flushed at most once per second (plus on `finish()`/`close()`). Flush writes crops atomically (`.tmp` + `fsync` + `os.replace`) before committing SQLite, then appends and `fsync`s `events.jsonl`. Face crops in `Visits` are created lazily only when an entry/exit event is emitted.
+- **Optional full-frame event PNGs** (`vcount/store.py`, `run.py`): gated `save_frame()` behind `save_event_frames` (default `False`). When enabled, uses a bounded `queue.Queue(maxsize=8)` with `put_nowait` (drop if full) and `IMWRITE_PNG_COMPRESSION=1`.
+- **Live latest-frame path & monotonic live timestamps** (`vcount/pipeline.py`, `vcount/source.py`): `LiveSource` bypasses `Prefetcher` via `_LiveAdapter` (logging a warning once if no frame arrives for 5 s) and uses `time.monotonic() - t0` instead of `CAP_PROP_POS_MSEC`.
+- **Reduced file prefetch depth** (`vcount/pipeline.py`): lowered `VideoSource` `Prefetcher` depth from `48` to `FILE_PREFETCH = 8`.
+- **Per-frame storage & stage timing diagnostics** (`vcount/pipeline.py`): replaced per-frame metric lists with `array.array('d')`, cleared `tr.first_frame` after `visits.seen` (unless an identity switch just set it), and added `stage_ms`, `detect_calls`, `mirror_calls`, `empty_frames`, and `detect_ms_by_tenth` to `metrics.json`.
+
+### New configuration keys (defaults)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `mirror_policy` | `"active"` | Mirror fallback mode on empty first-pass frames: `"always"`, `"active"`, or `"every_k"`. |
+| `mirror_probe_k` | `8` | When `mirror_policy` is `"active"` and `> 0`, also probe the mirror pass on every `k`-th consecutive empty cycle. |
+| `reembed_s` | `0.0` | Minimum seconds between re-embedding a track that already has a `face_id` (`0.0` = every detection cycle). |
+| `min_hits_to_register` | `1` | Detection cycles a track must match before registering a new `face_id`. |
+| `save_event_frames` | `false` | Optional full-frame PNG saving under `logs/frames/` (bounded async queue). |
+
+### What did NOT change
+- Model files (`models/yolov8n-face.onnx`, `models/w600k_mbf.onnx`), `det_input_size`, detection/match/quality thresholds.
+- Output schema (`events.jsonl`, `visitors.db` tables, crop paths, existing `metrics.json` keys, `events.log` content).
+
+### Measured results
+
+Only **`record_20250620_190324.mp4`** has a baseline from the original unmodified code (`12.54 fps`). All other videos were compared in reference mode (or against `mirror_policy: "always"`).
+
+| Run (`record_20250620_190324.mp4`, 1502 frames) | Speed | Latency (p50 / p95 / max) | CPU | Peak RSS (growth) | Events vs baseline |
+| --- | --- | --- | --- | --- | --- |
+| Original baseline (`out-baseline/`) | 12.54 fps (0.50x RT) | 4586.8 / 4965.4 / 5053.7 ms | 683.3 CPU-s | 973 MB (-10.7 MB) | 6 events, 3 visitors |
+| Final defaults (`out-final/`) | **44.93 fps** (1.79x RT, **3.58x**) | **214.0 / 393.3 / 453.2 ms** | **257.8 CPU-s** | **536 MB (-2.8 MB)** | **6/6 matched** |
+| Kill tests (`--kill-after 5, 10, 20 s`) | 44.20 / 45.46 / 45.29 fps | p95 420.5 / 391.8 / 391.2 ms | 256.5–261.9 CPU-s | 537 MB | **PASS** (6 ev / 3 vis each) |
+
+Per-stage average time (`out-final/metrics.json`): `detect` 43.591 ms, `track` 0.038 ms, `align+embed+match` 1.435 ms, `events` 0.008 ms, `store.flush` 0.103 ms (`detect_calls=867`, `mirror_calls=116`, `empty_frames=508`).
+
+- **All 23 videos (`mirror_policy: "active"`, `mirror_probe_k: 8`, `reembed_s: 0.0`)**: averaged **39.91 fps** (`3,956` total `mirror_calls` vs `13,289` under `"always"` at `26.58 fps`). **22/23 videos** matched `"always"` with zero differences; the sole difference was `record_20250620_190727.mp4`, where `"active"` suppressed one back-of-head/hair-clip false positive (`entry`/`exit` at `39.07 s`). (`184605` and `185008` produced 0 events under every policy due to `frontalness`/`size`/`sharpness` < 0.5.)
+- **`min_hits_to_register=2` rejected**: tested across all 23 videos; while it suppressed 3 back-of-head false positives (`184049`, `190727`, `190928`), it dropped real faces on `184807`, `185109`, and `190828` and added extra events on `video_sample1.mp4` (`13` missing, `3` extra vs default `1`). Default remains `1`.
+- **Live RTSP (10 min, `mediamtx`, 10 s outage at min 4, SIGINT at min 10)**:
+  - Final defaults: **22.91 fps** (up from **18.83 fps** with `mirror_policy: "always"`), **13,741 / 14,679** frames processed (**93.6%**), latency p50 **29.5 ms** / p95 **92.4 ms** / max **143.1 ms**, `unique_faces=3`, `59` events, 1 stall warning during the outage.
+  - **Memory behaviour**: in both 10-minute and 9-minute 5-outage reconnect tests, RSS showed a **one-time jump on the first reconnect** (from OpenCV/FFmpeg capture re-open, e.g. `+55.8 MB` default / `+42.9 MB` with `MALLOC_ARENA_MAX=2`), then stayed flat afterwards (`463.5 → 454.3 MB` in the final 10-min run; `+2.5 MB` default / `-0.9 MB` `MALLOC_ARENA_MAX=2` across reconnects 2–5).
+
+> **Thermal caveat:** Measured on an AMD Ryzen 7 7435HS (8 physical cores / 16 logical threads). Sustained CPU temperature reached **84–93 °C** (`acpitz`), so single-run FPS can vary by ~5–10% across runs and results will vary on other hardware.
+
+

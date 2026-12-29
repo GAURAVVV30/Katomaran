@@ -1,4 +1,5 @@
 """Model loading and CPU thread settings. Models are loaded once, before the frame loop."""
+import logging
 import os
 
 import cv2
@@ -7,13 +8,25 @@ import onnxruntime as ort
 from .detector import Detector
 from .recognition import Embedder
 
+log = logging.getLogger(__name__)
+
 
 def set_threads(num_threads):
     if num_threads > 0:
         n = num_threads
     else:
-        n = max(1, (os.cpu_count() or 2) // 2 - 1)
+        physical = None
+        try:
+            import psutil
+
+            physical = psutil.cpu_count(logical=False)
+        except Exception:
+            physical = None
+        if not physical:
+            physical = max(1, (os.cpu_count() or 2) // 2)
+        n = max(1, physical - 1)
     cv2.setNumThreads(1)
+    log.debug("threads=%d", n)
     return n
 
 
